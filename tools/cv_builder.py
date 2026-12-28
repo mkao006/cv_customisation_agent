@@ -1,3 +1,5 @@
+from typing import Optional
+
 from markdown import markdown
 from xhtml2pdf import pisa
 from agent.models import OptimizedCV
@@ -37,8 +39,12 @@ class CVBuilder:
             pisa.CreatePDF(styled_html, dest=f)
 
     @staticmethod
-    def generate_cv_markdown(cv: OptimizedCV) -> str:
-        md = f"# Michael C. J. Kao\n\n## Professional Summary\n{cv.summary}\n\n"
+    def generate_cv_markdown(cv: OptimizedCV, contact: Optional[dict] = None) -> str:
+        md = "# Michael C. J. Kao\n\n"
+        details = [str(v) for v in (contact or {}).values() if v]
+        if details:
+            md += " | ".join(details) + "\n\n"
+        md += f"## Professional Summary\n{cv.summary}\n\n"
         
         md += "## Technical Skills\n"
         for s in cv.skills:

@@ -33,7 +33,9 @@ class TestTools(unittest.TestCase):
                     job_title="Dev",
                     company="Tech",
                     dates="2020-2021",
-                    responsibilities=["Code"]
+                    role_summary="Wrote code",
+                    project_highlight=["Built a thing"],
+                    technical_stack=None
                 )
             ],
             education=[

@@ -2,9 +2,14 @@ from langchain_openai import ChatOpenAI
 from langchain_tavily import TavilySearch
 from config.settings import Settings
 
+# Tavily rejects longer queries.
+MAX_QUERY_CHARS = 400
+
+
 class LLMClient:
-    def __init__(self, model_name=None):
+    def __init__(self, model_name=None, temperature=0.7):
         Settings.validate()
+        self.temperature = temperature
         self.standard_model_name = model_name or Settings.DEFAULT_MODEL
         self.strong_model_name = Settings.STRONG_MODEL
         
@@ -21,7 +26,7 @@ class LLMClient:
             model=model_name,
             openai_api_key=Settings.OPENROUTER_API_KEY,
             openai_api_base="https://openrouter.ai/api/v1",
-            temperature=0.7,
+            temperature=self.temperature,
             default_headers={
                 "HTTP-Referer": "https://github.com/mkao006/cv_customisation_agent",
                 "X-Title": "CV Customisation Agent",
@@ -40,7 +45,25 @@ class LLMClient:
 
     def search(self, query: str, config=None) -> str:
         """Performs a general search."""
-        return str(self.tavily.invoke(query, config=config))
+        return self._run_search(self.tavily, query, config)
+
+    @staticmethod
+    def _run_search(tool, query: str, config=None) -> str:
+        """Returns the results, or text starting with SEARCH_FAILED. The Tavily tool
+        returns errors as normal output, so they have to be looked for."""
+        query = " ".join(query.split())
+        if len(query) > MAX_QUERY_CHARS:
+            print(f"[!] Search query cut from {len(query)} to {MAX_QUERY_CHARS} characters")
+            query = query[:MAX_QUERY_CHARS]
+        result = tool.invoke(query, config=config)
+        if isinstance(result, dict):
+            error = result.get("error") or (None if result.get("results") else "no results")
+        else:
+            error = result or "no results"
+        if error:
+            print(f"[X] Search failed: {error}")
+            return f"SEARCH_FAILED: {error}"
+        return str(result)
 
     def xray_search(self, query: str, domains=["linkedin.com/in"], max_results=10, config=None) -> str:
         """Performs a precision X-Ray search targeting specific domains."""
@@ -50,4 +73,4 @@ class LLMClient:
             search_depth="advanced",
             include_domains=domains
         )
-        return str(advanced_search.invoke(query, config=config))
+        return self._run_search(advanced_search, query, config)

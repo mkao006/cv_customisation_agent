@@ -1,153 +1,230 @@
-import os
-import yaml
+"""Runs the agent on every job ad and evaluates the CVs it writes.
+
+    uv run python evaluate.py                          # tuning job ads
+    uv run python evaluate.py --split holdout          # before a release only
+    uv run python evaluate.py --baseline data/eval_results/<run>
+    uv run python evaluate.py --rescore data/eval_results/<run> --no-judge   # free, no LLM calls
+"""
+
+import argparse
+import csv
 import json
-import glob
-import re
+import random
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import List
+
+import yaml
 from opentelemetry import trace
+
+from agent.models import OptimizedCV
 from agent.orchestrator import Orchestrator
-from agent.llm_client import LLMClient
-from tools.cv_builder import CVBuilder
-from evaluation import CVAnalyzer, FaithfulnessEvaluator
-from evaluation.models import JudgeAudit, FaithfulnessAudit
-from evaluation.utils import (
-    clean_text,
-    is_exact_match,
-    check_yoe_hallucination,
-    check_metric_hallucination
-)
 from config.settings import Settings
+from evaluation.checks import CheckResult, master_data_problems, run_checks
+from evaluation.evaluator import FaithfulnessEvaluator
+from tools.cv_builder import CVBuilder
+
+MASTER_CV_PATH = "data/base_cv/master_cv.yaml"
+JD_DIR = "data/eval_jd"
+RESULTS_DIR = Path("data/eval_results")
+SPLITS_FILE = "splits.yaml"
 
 tracer = trace.get_tracer(__name__)
-OPENINFERENCE_SPAN_KIND = "openinference.span.kind"
-
-def get_git_revision_hash() -> str:
-    try: return subprocess.check_output(['git', 'rev-parse', '--short', 'HEAD']).decode('ascii').strip()
-    except Exception: return "no-git"
 
 
-def evaluate_jd(jd_file, experiment_id, experiment_dir, master_cv_path, master_cv_text, normalized_master, orchestrator, llm_client):
-    jd_filename = os.path.basename(jd_file)
-    jd_base = jd_filename.replace(".yaml", "").replace(".yml", "")
-    with tracer.start_as_current_span(f"Evaluate JD: {jd_filename}") as span:
-        span.set_attribute(OPENINFERENCE_SPAN_KIND, "CHAIN")
-        print(f">> Evaluating JD: {jd_filename}")
-        trace_config = {"callbacks": []}
-        
-        with open(jd_file, "r") as f:
-            jd_data = yaml.safe_load(f)
-            jd_text = yaml.dump(jd_data, default_flow_style=False)
+def git_revision() -> str:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+    except Exception:
+        return "no-git"
 
+
+def load_jd_files(jd_dirs: List[str], split: str) -> List[Path]:
+    """A job ad is for tuning unless its folder's splits.yaml lists it under holdout."""
+    files = []
+    for jd_dir in map(Path, jd_dirs):
+        splits_path = jd_dir / SPLITS_FILE
+        holdout = set(yaml.safe_load(splits_path.read_text())["holdout"]) if splits_path.exists() else set()
+        for path in sorted(jd_dir.glob("*.yaml")):
+            if path.name == SPLITS_FILE:
+                continue
+            if split == "all" or (path.stem in holdout) == (split == "holdout"):
+                files.append(path)
+    return files
+
+
+def run_agent(orchestrator, jd_file: Path, out_dir: Path) -> None:
+    """Runs the agent and saves what scoring needs, so a run can be re-scored for free."""
+    state = orchestrator.run({
+        "original_cv": MASTER_CV_PATH, "jd_source": str(jd_file), "max_research_iterations": 1,
+        "personalization_instructions": "",
+    })
+    if state.get("jd_validation_error"):
+        raise ValueError(state["jd_validation_error"])
+    if not state.get("final_ats_cv"):
+        raise ValueError("The agent returned no CV")
+    (out_dir / "cv.json").write_text(state["final_ats_cv"].model_dump_json(indent=2))
+    research = {k: state.get(k) for k in ("company_research", "best_practices_research", "competing_candidates_research")}
+    (out_dir / "research.json").write_text(json.dumps(research, indent=2))
+
+
+def score_cv(out_dir: Path, jd_file: Path, master: dict, judge) -> List[CheckResult]:
+    cv = OptimizedCV.model_validate_json((out_dir / "cv.json").read_text())
+    cv_md = CVBuilder.generate_cv_markdown(cv, master.get("contact"))
+    (out_dir / "TAILORED_CV.md").write_text(cv_md)
+    CVBuilder.render_pdf(cv_md, str(out_dir / "TAILORED_CV.pdf"))
+    jd_text = yaml.safe_dump(yaml.safe_load(jd_file.read_text()), allow_unicode=True, width=10_000)
+    state = json.loads((out_dir / "research.json").read_text())
+    checks = run_checks(cv, cv_md, master, jd_text, state)
+    if judge:
         try:
-            final_state = orchestrator.run({
-                "original_cv": master_cv_path, "jd_source": jd_file, "jd_text": "", "jd_validation_error": None,
-                "research_iteration": 0, "max_research_iterations": 1, "research_gaps": "",
-                "company_research": "", "best_practices_research": "", "competing_candidates_research": "",
-                "application_strategy": "", "personalization_instructions": "STRICT ADHERENCE TO MASTER CV RECORDS.",
-                "final_ats_cv": None
-            })
-            tailored_cv = final_state.get("final_ats_cv")
-            if not tailored_cv: return None
-
-            jd_output_dir = os.path.join(experiment_dir, "artifacts", jd_base)
-            os.makedirs(jd_output_dir, exist_ok=True)
-            cv_md = CVBuilder.generate_cv_markdown(tailored_cv)
-            with open(os.path.join(jd_output_dir, "TAILORED_CV.md"), "w") as f: f.write(cv_md)
-            CVBuilder.render_pdf(cv_md, os.path.join(jd_output_dir, "TAILORED_CV.pdf"))
-
-            # Audits
-            yoe_audit = check_yoe_hallucination(cv_md)
-            metric_audit = check_metric_hallucination(cv_md, master_cv_text)
-            ats_audit = CVAnalyzer.run_full_audit(tailored_cv, cv_md, jd_text, master_cv_text, llm_client, trace_config)
-
-            # Context-Aware Judge Pass
-            judge_prompt = f"Audit keywords against Master Records. Flag tech NOT mentioned in Master. MASTER: {master_cv_text} CV: {cv_md}"
-            structured_judge = llm_client.with_structured_output(JudgeAudit, use_strong=True)
-            llm_judge_data = structured_judge.invoke(judge_prompt, config=trace_config)
-
-            # Faithfulness Evaluation (using Gemini to avoid same-model bias)
-            faithfulness_evaluator = FaithfulnessEvaluator()
-            faithfulness_audit = faithfulness_evaluator.evaluate(
-                source_text=master_cv_text,
-                generated_cv=cv_md,
-                config=trace_config
-            )
-
-            return {
-                "jd": jd_filename,
-                "yoe_audit": yoe_audit,
-                "metric_audit": metric_audit,
-                "ats_audit": ats_audit.model_dump(),
-                "llm_judge_audit": {"hallucinations": llm_judge_data.hallucinations, "count": llm_judge_data.count},
-                "faithfulness_audit": faithfulness_audit.model_dump(),
-                "overall_status": ats_audit.overall_recommendation
-            }
+            source = yaml.safe_dump(master, allow_unicode=True, sort_keys=False)
+            result, audit = judge.evaluate(source, cv_md)
+            (out_dir / "claims.json").write_text(audit.model_dump_json(indent=2))
         except Exception as e:
-            print(f"   [X] Error during evaluation of {jd_filename}: {e}")
-            return None
+            result = CheckResult(name="faithfulness", kind="gate", status="error", evidence=[str(e)[:300]])
+        checks.append(result)
+    return checks
 
-def run_evaluation():
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    git_hash = get_git_revision_hash()
-    experiment_id = f"{timestamp}_{git_hash}"
-    experiment_dir = os.path.join("data/eval_results", experiment_id)
-    os.makedirs(experiment_dir, exist_ok=True)
-    master_cv_path = "data/base_cv/master_cv.yaml"
-    with open(master_cv_path, "r") as f: master_cv_data = yaml.safe_load(f)
-    master_cv_text = yaml.dump(master_cv_data, default_flow_style=False)
-    normalized_master = clean_text(master_cv_text)
-    jd_files = glob.glob("data/eval_jd/*.yaml")
-    Settings.init_tracing()
-    orchestrator = Orchestrator()
-    llm_client = LLMClient()
-    results = []
-    print(f"\n--- Starting Experiment: {experiment_id} ---")
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = [executor.submit(evaluate_jd, f, experiment_id, experiment_dir, master_cv_path, master_cv_text, normalized_master, orchestrator, llm_client) for f in jd_files]
-        for future in as_completed(futures):
-            res = future.result()
-            if res: results.append(res)
 
-    # Calculate faithfulness metrics
-    faithfulness_scores = [r["faithfulness_audit"]["faithfulness_score"] for r in results if "faithfulness_audit" in r]
-    avg_faithfulness = sum(faithfulness_scores) / len(faithfulness_scores) if faithfulness_scores else 0
-    faithfulness_failures = sum(1 for r in results if "faithfulness_audit" in r and r["faithfulness_audit"]["faithfulness_score"] < 98.0)
+def evaluate_case(jd_file: Path, repeat: int, run_dir: Path, master: dict, orchestrator, judge) -> dict:
+    case = f"{jd_file.stem}#{repeat}"
+    out_dir = run_dir / "artifacts" / f"{jd_file.stem}_{repeat}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tracer.start_as_current_span(f"Evaluate {case}"):
+        try:
+            if orchestrator:
+                run_agent(orchestrator, jd_file, out_dir)
+            checks = score_cv(out_dir, jd_file, master, judge)
+        except Exception as e:
+            # A crash is a result. Dropping it would raise the pass rate.
+            checks = [CheckResult(name="agent_run", kind="gate", status="error", evidence=[f"{type(e).__name__}: {e}"[:300]])]
+    usable = all(c.status == "pass" for c in checks if c.kind == "gate")
+    return {"case": case, "usable": usable, "checks": [c.model_dump() for c in checks]}
 
-    summary = {
-        "experiment_id": experiment_id,
-        "metrics": {
-            "total_jds": len(results),
-            "yoe_hallucinations": sum(1 for r in results if r["yoe_audit"]["status"] == "fail"),
-            "metric_hallucinations": sum(1 for r in results if r["metric_audit"]["status"] == "fail"),
-            "faithfulness_failures": faithfulness_failures,
-            "avg_evidence_score": sum(r["ats_audit"]["evidence_score"] for r in results) / len(results) if results else 0,
-            "avg_alignment_score": sum(r["ats_audit"]["alignment_score"] for r in results) / len(results) if results else 0,
-            "avg_faithfulness_score": avg_faithfulness
-        },
-        "details": results
+
+def summarise(results: List[dict]) -> dict:
+    gates, scores = {}, {}
+    for result in results:
+        for check in result["checks"]:
+            if check["kind"] == "gate":
+                counts = gates.setdefault(check["name"], {"pass": 0, "fail": 0, "error": 0})
+                counts[check["status"]] += 1
+            elif check["score"] is not None:
+                scores.setdefault(check["name"], []).append(check["score"])
+    return {
+        "cases": len(results),
+        "usable": sum(r["usable"] for r in results),
+        "gates": gates,
+        "scores": {name: sum(v) / len(v) for name, v in scores.items()},
     }
 
-    # PRINT SUMMARY TABLE
-    print("\n" + "="*100)
-    print(f"HYBRID ATS EVALUATION SUMMARY: {experiment_id}")
-    print("="*100)
-    print(f"{'JD Filename':<20} | {'YoE':<5} | {'Metric':<6} | {'Faith':<6} | {'Evidence':<8} | {'Align':<7} | {'Status'}")
-    print("-" * 100)
-    for r in results:
-        yoe = "FAIL" if r["yoe_audit"]["status"] == "fail" else "PASS"
-        metric = "FAIL" if r["metric_audit"]["status"] == "fail" else "PASS"
-        a = r["ats_audit"]
-        faith_score = r.get("faithfulness_audit", {}).get("faithfulness_score", 0.0)
-        faith_str = f"{faith_score:.0f}" if faith_score >= 0 else "N/A"
-        print(f"{r['jd']:<20} | {yoe:<5} | {metric:<6} | {faith_str:<6} | {a['evidence_score']:<8.0f} | {a['alignment_score']:<7} | {r['overall_status']}")
-    print("-" * 100)
-    print(f"AVG EVIDENCE: {summary['metrics']['avg_evidence_score']:.1f}%  |  AVG ALIGNMENT: {summary['metrics']['avg_alignment_score']:.1f}%  |  AVG FAITHFULNESS: {summary['metrics']['avg_faithfulness_score']:.1f}%")
-    print("="*100)
 
-    with open(os.path.join(experiment_dir, "experiment_results.json"), "w") as f: json.dump(summary, f, indent=4)
-    print(f"Artifacts: {experiment_dir}\n")
+def compare(results: List[dict], baseline: List[dict]) -> List[str]:
+    """Paired by job ad: what newly fails, and score changes with a 90% bootstrap interval."""
+    def by_jd(rows):
+        table = {}
+        for row in rows:
+            for check in row["checks"]:
+                key = (row["case"].split("#")[0], check["name"])
+                table.setdefault(key, []).append(check)
+        return table
+
+    new, old = by_jd(results), by_jd(baseline)
+    lines, deltas = [], {}
+    for (jd, name), checks in sorted(new.items()):
+        before = old.get((jd, name))
+        if checks[0]["kind"] == "gate":
+            was_clean = before is not None and all(c["status"] == "pass" for c in before)
+            if any(c["status"] != "pass" for c in checks) and (was_clean or name == "agent_run"):
+                lines.append(f"REGRESSION {jd}: {name}")
+        elif before:
+            a = [c["score"] for c in before if c["score"] is not None]
+            b = [c["score"] for c in checks if c["score"] is not None]
+            if a and b:
+                deltas.setdefault(name, []).append(sum(b) / len(b) - sum(a) / len(a))
+    rng = random.Random(0)
+    for name, values in deltas.items():
+        means = sorted(sum(rng.choices(values, k=len(values))) / len(values) for _ in range(2000))
+        lines.append(f"{name}: {sum(values) / len(values):+.1f} (90% interval {means[100]:+.1f} to {means[1899]:+.1f}, {len(values)} job ads)")
+    return lines
+
+
+def write_claims_to_label(run_dir: Path) -> None:
+    rows = []
+    for path in sorted(run_dir.glob("artifacts/*/claims.json")):
+        for claim in json.loads(path.read_text())["claims"]:
+            rows.append([path.parent.name, claim["claim"], "", "yes" if claim["supported"] else "no", claim["reason"]])
+    if rows:
+        with open(run_dir / "claims_to_label.csv", "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["case", "claim", "human", "judge", "judge_reason"])
+            writer.writerows(rows)
+
+
+def print_report(run_dir: Path, summary: dict, results: List[dict], comparison: List[str]) -> None:
+    print(f"\n{run_dir}\nUsable CVs (every gate passed): {summary['usable']} of {summary['cases']}\n")
+    for name, counts in summary["gates"].items():
+        print(f"  {name:<22} pass {counts['pass']:<3} fail {counts['fail']:<3} error {counts['error']}")
+    for name, score in summary["scores"].items():
+        print(f"  {name:<22} {score:.0f}")
+    for result in results:
+        for check in result["checks"]:
+            if check["kind"] == "gate" and check["status"] != "pass":
+                for line in check["evidence"]:
+                    print(f"  [{result['case']}] {check['name']}: {line}")
+    if comparison:
+        print("\nAgainst the baseline:")
+        for line in comparison:
+            print(f"  {line}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--jd-dir", action="append", help=f"Folder of job ads, repeatable (default {JD_DIR})")
+    parser.add_argument("--split", choices=["tune", "holdout", "all"], default="tune")
+    parser.add_argument("--repeats", type=int, default=1, help="Runs per job ad, to see how much results vary")
+    parser.add_argument("--rescore", help="Score the CVs of an earlier run again, without running the agent")
+    parser.add_argument("--no-judge", action="store_true", help="Skip the LLM judge")
+    parser.add_argument("--baseline", help="Earlier run to compare with")
+    args = parser.parse_args()
+
+    with open(MASTER_CV_PATH) as f:
+        master = yaml.safe_load(f)
+    for problem in master_data_problems(master):
+        print(f"Master CV gap: {problem}")
+
+    jd_files = load_jd_files(args.jd_dir or [JD_DIR], args.split)
+    if args.rescore:
+        run_dir, orchestrator = Path(args.rescore), None
+        # Folders without a CV are earlier crashes and still count as failures.
+        cases = [(f, int(d.name.rsplit("_", 1)[1])) for f in jd_files
+                 for d in sorted((run_dir / "artifacts").glob(f"{f.stem}_[0-9]*"))]
+    else:
+        run_dir = RESULTS_DIR / f"{datetime.now():%Y%m%d_%H%M%S}_{git_revision()}"
+        Settings.init_tracing()
+        orchestrator = Orchestrator()
+        cases = [(f, i) for f in jd_files for i in range(1, args.repeats + 1)]
+    if not cases:
+        raise SystemExit("No cases to evaluate")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    judge = None if args.no_judge else FaithfulnessEvaluator()
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(lambda c: evaluate_case(*c, run_dir, master, orchestrator, judge), cases))
+
+    summary = summarise(results)
+    comparison = []
+    if args.baseline:
+        baseline = json.loads((Path(args.baseline) / "results.json").read_text())
+        comparison = compare(results, baseline["results"])
+    (run_dir / "results.json").write_text(json.dumps(
+        {"git": git_revision(), "split": args.split, "summary": summary, "comparison": comparison, "results": results}, indent=2))
+    write_claims_to_label(run_dir)
+    print_report(run_dir, summary, results, comparison)
+
 
 if __name__ == "__main__":
-    run_evaluation()
+    main()

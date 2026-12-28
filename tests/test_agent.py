@@ -29,16 +29,16 @@ class TestAgent(unittest.TestCase):
 
     def test_validate_jd_success(self):
         self.mock_llm_client.invoke_llm.return_value = "YES, looks like a JD"
-        result = self.orchestrator.validate_jd(self.state)
+        result = self.orchestrator.validate_jd(self.state, {})
         self.assertIsNone(result.get("jd_validation_error"))
 
     def test_validate_jd_failure(self):
         self.mock_llm_client.invoke_llm.return_value = "NO, this is a recipe"
-        result = self.orchestrator.validate_jd(self.state)
+        result = self.orchestrator.validate_jd(self.state, {})
         self.assertIsNotNone(result.get("jd_validation_error"))
 
     def test_research_hub_passthrough(self):
-        result = self.orchestrator.research_hub(self.state)
+        result = self.orchestrator.research_hub(self.state, {})
         self.assertEqual(result, self.state)
 
     def test_route_jd_validation_valid(self):

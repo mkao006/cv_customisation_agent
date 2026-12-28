@@ -75,7 +75,7 @@ class Orchestrator:
                 
             return {
                 "jd_text": jd_text, "original_cv": cv_text, "jd_validation_error": None,
-                "research_iteration": 0, "max_research_iterations": 3, "research_gaps": "",
+                "research_iteration": 0, "max_research_iterations": state.get("max_research_iterations", 3), "research_gaps": "",
                 "company_research": "", "best_practices_research": "", "competing_candidates_research": ""
             }
         except Exception as e:

@@ -40,10 +40,23 @@ python main.py --cv data/base_cv/master_cv.yaml --jd "https://company.com/job-ur
 ```
 
 ### Evaluation Suite
-Run a parallel, semantic hallucination check against all JDs in `data/eval_jd/`:
+Run the agent on the tuning job ads in `data/eval_jd/` and evaluate each CV:
 ```bash
 make evaluate
 ```
+A CV is usable only if every gate passes: years of experience, numbers, employment facts, tools,
+risky claims such as "real-time", contact details, rendering, search health and an LLM faithfulness judge.
+Job ad coverage, skills shown and readability are scores for comparing two versions.
+
+| Command | Description |
+| :--- | :--- |
+| `uv run python evaluate.py --jd-dir <folder>` | Use job ads kept outside the repository |
+| `uv run python evaluate.py --baseline data/eval_results/<run>` | Compare with an earlier run |
+| `uv run python evaluate.py --rescore data/eval_results/<run> --no-judge` | Score saved CVs again, without LLM calls |
+| `uv run python evaluate.py --split holdout` | Job ads the prompts were never tuned on. Use before a release only |
+| `uv run python -m evaluation.calibration <run>/claims_to_label.csv` | Compare the judge with your own labels |
+
+`splits.yaml` in each job ad folder lists the holdout job ads. `data/tech_terms.yaml` lists the technologies the checks recognise.
 
 ### Utility Commands
 | Command | Description |

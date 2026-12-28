@@ -1,6 +1,7 @@
 import os
 import argparse
 import json
+import yaml
 from datetime import datetime
 from opentelemetry import trace
 from config.settings import Settings
@@ -11,6 +12,13 @@ tracer = trace.get_tracer(__name__)
 
 # Constants for OpenInference
 OPENINFERENCE_SPAN_KIND = "openinference.span.kind"
+
+def load_contact(cv_path):
+    """Contact details from a YAML master CV. They skip the LLM, so they cannot be altered."""
+    if not cv_path.endswith((".yaml", ".yml")):
+        return None
+    with open(cv_path) as f:
+        return yaml.safe_load(f).get("contact")
 
 def main():
     parser = argparse.ArgumentParser(description="AI Job Research & CV Tailoring Agent")
@@ -83,7 +91,7 @@ def main():
         # 2. Export Tailored CV
         cv_obj = final_state["final_ats_cv"]
         if cv_obj:
-            cv_md = CVBuilder.generate_cv_markdown(cv_obj)
+            cv_md = CVBuilder.generate_cv_markdown(cv_obj, load_contact(args.cv))
             cv_md_path = os.path.join(output_dir, "TAILORED_CV.md")
             with open(cv_md_path, "w") as f:
                 f.write(cv_md)

@@ -15,10 +15,12 @@ This agent is designed to produce high-integrity, ATS-optimized, and project-cen
 - **Schema**: `OptimizedCV` (in `agent/models.py`) requires `role_summary`, `project_highlight` (list), and `technical_stack` (string).
 - **Indentation**: Markdown output in `CVBuilder.generate_cv_markdown` must be strictly validated to ensure proper rendering for both PDF and parsing.
 
-### 3. Hybrid Evaluation (ATS Mock)
-- **Deterministic Audits**: `evaluate.py` uses regex for Year of Experience (YoE) and Metric hallucination checks.
-- **Semantic Judge**: Uses the `JudgeAudit` model to compare CV keywords against the Master CV records.
-- **Evidence Scoring**: `CVAnalyzer.calculate_evidence_score` checks if listed skills appear in the experience descriptions or tech stacks.
+### 3. Evaluation
+- **Gates and scores**: `evaluation/checks.py` holds deterministic checks, one per error type. Every gate must pass. Scores only compare versions.
+- **Judge**: `evaluation/evaluator.py` lists each claim with a verdict, using a different model family. It covers only what code cannot check.
+- **Errors count**: a crashed run or judge is an `error`, never a pass and never dropped.
+- **New failure found**: add it to `PLANTED_ERRORS` in `tests/test_checks.py` first, then make a gate catch it.
+- **Holdout**: never tune prompts on job ads listed in a `splits.yaml`.
 
 ## Key Files
 - `agent/models.py`: All Pydantic schemas and `AgentState`.
