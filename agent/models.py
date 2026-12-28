@@ -23,6 +23,12 @@ class OptimizedCV(BaseModel):
 
 
 
+class JobSearchTerms(BaseModel):
+    company: str = Field(description="The hiring company")
+    job_title: str = Field(description="The primary job title, without team or level codes")
+    location: str = Field(description="City or country of the job, or an empty string if not stated")
+    keywords: List[str] = Field(description="The top 3 must-have technical skills")
+
 class AgentState(TypedDict):
     original_cv: str
     jd_source: str

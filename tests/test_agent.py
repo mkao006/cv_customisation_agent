@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 from agent.orchestrator import Orchestrator
-from agent.models import AgentState
+from agent.models import AgentState, JobSearchTerms
 
 class TestAgent(unittest.TestCase):
     def setUp(self):
@@ -50,6 +50,22 @@ class TestAgent(unittest.TestCase):
         self.state["jd_validation_error"] = "Error"
         route = self.orchestrator.route_jd_validation(self.state)
         self.assertEqual(route, "invalid")
+
+    def test_candidate_search_uses_the_job_location(self):
+        self.mock_llm_client.with_structured_output.return_value.invoke.return_value = JobSearchTerms(
+            company="Acme", job_title="Data Scientist", location="Singapore", keywords=["Python", "SQL"])
+        self.orchestrator.research_competing_candidates(self.state, {})
+        query = self.mock_llm_client.xray_search.call_args.kwargs["query"]
+        self.assertIn("Singapore", query)
+        self.assertNotIn("San Francisco", query)
+
+    def test_strategy_sees_research_but_not_failed_searches(self):
+        self.state["competing_candidates_research"] = "Profiles with pricing experience"
+        self.state["company_research"] = "SEARCH_FAILED: timeout"
+        self.orchestrator.synthesize_strategy(self.state, {})
+        prompt = self.mock_llm_client.invoke_llm.call_args.args[0]
+        self.assertIn("Profiles with pricing experience", prompt)
+        self.assertNotIn("SEARCH_FAILED", prompt)
 
 if __name__ == "__main__":
     unittest.main()

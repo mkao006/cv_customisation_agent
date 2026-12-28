@@ -4,10 +4,10 @@ import os
 from typing import Literal
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, END
-from agent.models import AgentState, OptimizedCV
+from agent.models import AgentState, JobSearchTerms, OptimizedCV
 from agent.llm_client import LLMClient
 from tools.job_search import JobSearch
-from prompts.templates import CV_GENERATION_TEMPLATE
+from prompts.templates import CV_GENERATION_TEMPLATE, STRATEGY_TEMPLATE
 
 class Orchestrator:
     def __init__(self, model_name=None):
@@ -98,11 +98,14 @@ class Orchestrator:
     def route_jd_validation(self, state: AgentState) -> Literal["valid", "invalid"]:
         return "invalid" if state.get("jd_validation_error") else "valid"
 
+    def extract_search_terms(self, state: AgentState, config: RunnableConfig) -> JobSearchTerms:
+        prompt = f"Extract the search terms from this Job Description:\n\n{state['jd_text']}"
+        return self.llm_client.with_structured_output(JobSearchTerms).invoke(prompt, config=config)
+
     def research_company(self, state: AgentState, config: RunnableConfig) -> AgentState:
         print(f"--- [Iter {state['research_iteration']}] Researching Company ---")
-        prompt = f"Extract the company name and job title from this Job Description:\n\n{state['jd_text']}"
-        info = self.llm_client.invoke_llm(prompt, config=config)
-        query = f"{info} company culture and goals 2026. Gaps to fill: {state.get('research_gaps', '')}"
+        terms = self.extract_search_terms(state, config)
+        query = f"{terms.company} {terms.job_title} company culture and goals 2026. Gaps to fill: {state.get('research_gaps', '')}"
         return {"company_research": self.llm_client.search(query, config=config)}
 
     def research_best_practices(self, state: AgentState, config: RunnableConfig) -> AgentState:
@@ -112,10 +115,8 @@ class Orchestrator:
 
     def research_competing_candidates(self, state: AgentState, config: RunnableConfig) -> AgentState:
         print(f"--- [Iter {state['research_iteration']}] X-Ray Sourcing LinkedIn Profiles ---")
-        prompt = f"Identify the primary Job Title and top 3 must-have technical keywords from this JD:\n\n{state['jd_text']}"
-        extraction = self.llm_client.invoke_llm(prompt, config=config)
-        gaps = state.get("research_gaps", "")
-        query = f"{extraction} 'San Francisco Bay Area' {gaps}"
+        terms = self.extract_search_terms(state, config)
+        query = " ".join([terms.job_title, *terms.keywords[:3], terms.location, state.get("research_gaps") or ""])
         results = self.llm_client.xray_search(
             query=query,
             domains=["linkedin.com/in"],
@@ -147,12 +148,16 @@ class Orchestrator:
 
     def synthesize_strategy(self, state: AgentState, config: RunnableConfig) -> AgentState:
         print("--- Synthesizing Strategy (Strong Model) ---")
-        prompt = f"""
-        Create a targeted resume strategy.
-        JD: {state['jd_text']}
-        CV: {state['original_cv']}
-        Output a detailed strategy highlighting key keywords, cultural fit, and gaps to mitigate.
-        """
+        def usable(field):
+            text = state.get(field) or ""
+            return "Not available." if not text or text.startswith("SEARCH_FAILED") else text
+
+        prompt = STRATEGY_TEMPLATE.format(
+            jd_text=state['jd_text'],
+            original_cv=state['original_cv'],
+            candidates=usable("competing_candidates_research"),
+            company=usable("company_research"),
+        )
         return {"application_strategy": self.llm_client.invoke_llm(prompt, use_strong=True, config=config)}
 
     def generate_cv(self, state: AgentState, config: RunnableConfig) -> AgentState:
